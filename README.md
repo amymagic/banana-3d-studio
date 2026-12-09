@@ -23,6 +23,10 @@ Inspired by Google DeepMind's **[Promptable Visual Perception with Nano Banana 3
 | :---: | :---: |
 | ![Vice City Neon Portal](docs/preview_vice_portal.jpg) | ![Dual 331K 3D Point Cloud](docs/preview_dual_pointcloud.jpg) |
 
+| Drop Your Own 3 Maps (Auto-Routing + Auto Google Turbo Decoder) |
+| :---: |
+| ![Upload 3 Maps Modal](docs/preview_upload.jpg) |
+
 ---
 
 ## Key Features (核心亮点)
