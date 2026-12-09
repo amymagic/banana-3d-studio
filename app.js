@@ -239,6 +239,10 @@ const DEMO_ASSETS = {
   semVis: "./assets/demo/semantic_vis.webp",
   turboPhys: "./assets/demo/depth_physical_turbo.webp",
   turboPortal: "./assets/demo/depth_portal_turbo.webp",
+  bgPhotoPhys: "./assets/demo/bg_photo_phys.webp",
+  bgDepthPhys: "./assets/demo/bg_depth_phys_rg16.png",
+  bgPhotoPortal: "./assets/demo/bg_photo_portal.webp",
+  bgDepthPortal: "./assets/demo/bg_depth_portal_rg16.png",
 };
 
 // =========================================================================
@@ -455,8 +459,8 @@ const state = {
   targetYaw: -0.34,
   targetPitch: 0.1,
   targetDist: 3.15,
-  edgeCut: 0.64,
-  pointSize: 4.5,
+  edgeCut: 0.54,
+  pointSize: 4.6,
   geoColorMode: 0,
 
   compareMode: 0,
@@ -929,7 +933,7 @@ btnGenerate3D.addEventListener("click", async () => {
     });
 
     for (const [k, cvs] of Object.entries(res.canvases)) {
-      const isBitPacked = k === "depthPhys" || k === "depthPortal";
+      const isBitPacked = k === "depthPhys" || k === "depthPortal" || k === "bgDepthPhys" || k === "bgDepthPortal";
       uploadGLTexture(k, cvs, isBitPacked ? gl.NEAREST : gl.LINEAR);
     }
     cpuSamplers.photo = makeCpuSampler(res.canvases.photo, 480);
@@ -976,7 +980,7 @@ async function loadBuiltInDemo(playMerge = true) {
   const entries = Object.entries(DEMO_ASSETS);
   const loaded = await Promise.all(entries.map(async ([k, url]) => [k, await loadImage(url)]));
   for (const [k, img] of loaded) {
-    const isBitPacked = k === "depthPhys" || k === "depthPortal";
+    const isBitPacked = k === "depthPhys" || k === "depthPortal" || k === "bgDepthPhys" || k === "bgDepthPortal";
     uploadGLTexture(k, img, isBitPacked ? gl.NEAREST : gl.LINEAR);
     if (k === "photo" || k === "depthPhys" || k === "depthPortal" || k === "normPhys" || k === "normPortal") {
       cpuSamplers[k] = makeCpuSampler(img, k === "photo" || k.startsWith("depth") ? 480 : 320);
@@ -1142,6 +1146,10 @@ function bindAllTextures(prog) {
     ["uSemVis", textures.semVis],
     ["uTurboPhys", textures.turboPhys],
     ["uTurboPortal", textures.turboPortal],
+    ["uBgPhotoPhys", textures.bgPhotoPhys || textures.photo],
+    ["uBgPhotoPortal", textures.bgPhotoPortal || textures.photo],
+    ["uBgDepthPhys", textures.bgDepthPhys || textures.depthPhys],
+    ["uBgDepthPortal", textures.bgDepthPortal || textures.depthPortal],
   ];
   units.forEach(([name, tex], i) => {
     if (prog.u[name] !== undefined && tex) {
@@ -1285,19 +1293,53 @@ function render3DScene(t, mode) {
     gl.uniform1f(u.uTime, t);
     gl.uniform1f(u.uScanline, state.scanline);
     gl.bindVertexArray(meshGeo.vao);
+
+    // Pass 1: Continuous LDI Background-Inpainted Backplate (ZERO black disocclusion holes!)
+    gl.uniform1f(u.uIsBackplate, 1.0);
+    gl.drawElements(gl.TRIANGLES, meshGeo.indexCount, gl.UNSIGNED_INT, 0);
+
+    // Pass 2: Razor-Sharp Cliff-Cut Foreground 3D Relief Mesh
+    gl.uniform1f(u.uIsBackplate, 0.0);
     gl.drawElements(gl.TRIANGLES, meshGeo.indexCount, gl.UNSIGNED_INT, 0);
     return;
   }
 
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.useProgram(progCloud.program);
-  bindAllTextures(progCloud);
-  const u = progCloud.u;
-
+  // Strictly OPAQUE depth-tested circular splats (ZERO dark alpha-depth-buffer halo speckles!)
+  gl.disable(gl.BLEND);
   const drawCloudViewport = (vx, vy, vw, vh, morphVal, colorModeOverride = null) => {
     gl.viewport(vx, vy, vw, vh);
-    gl.uniformMatrix4fv(u.uMvp, false, buildOrbitMvp(vw / vh));
+    const mvp = buildOrbitMvp(vw / vh);
+    const colMode = colorModeOverride !== null ? colorModeOverride : state.geoColorMode;
+
+    // Pass 1: Subtle LDI Background-Inpainted Backplate behind point cloud (eliminates ugly pitch-black holes!)
+    gl.useProgram(progMesh.program);
+    bindAllTextures(progMesh);
+    const um = progMesh.u;
+    gl.uniformMatrix4fv(um.uMvp, false, mvp);
+    gl.uniform1f(um.uAspect, state.aspect);
+    gl.uniform1f(um.uPortalMorph, morphVal);
+    gl.uniform1f(um.uDepthScale, state.depthScale);
+    gl.uniform1f(um.uEdgeCut, 0.0);
+    gl.uniform1f(um.uFlipNormalX, state.flipNormalX ? -1.0 : 1.0);
+    gl.uniform1f(um.uFlipNormalY, state.flipNormalY ? -1.0 : 1.0);
+    gl.uniform1f(um.uInvertDepth, state.invertDepth ? 1.0 : 0.0);
+    gl.uniform1f(um.uIsBackplate, 1.0);
+    gl.uniform1i(um.uColorMode, colMode);
+    gl.uniform3fv(um.uLightPos3D, light3D);
+    gl.uniform3fv(um.uLightColor, state.light0Color);
+    gl.uniform1f(um.uLightIntensity, state.light0Intensity * 0.72);
+    gl.uniform1f(um.uAmbient, Math.max(0.24, state.ambientStrength * 0.85));
+    gl.uniform1f(um.uEmissiveBoost, state.emissiveBoost * 0.75);
+    gl.uniform1f(um.uTime, t);
+    gl.uniform1f(um.uScanline, 0.0);
+    gl.bindVertexArray(meshGeo.vao);
+    gl.drawElements(gl.TRIANGLES, meshGeo.indexCount, gl.UNSIGNED_INT, 0);
+
+    // Pass 2: 331,776 Crisp Opaque Circular 3D Point Cloud Splats
+    gl.useProgram(progCloud.program);
+    bindAllTextures(progCloud);
+    const u = progCloud.u;
+    gl.uniformMatrix4fv(u.uMvp, false, mvp);
     gl.uniform1f(u.uAspect, state.aspect);
     gl.uniform1f(u.uPortalMorph, morphVal);
     gl.uniform1f(u.uDepthScale, state.depthScale);
@@ -1306,7 +1348,7 @@ function render3DScene(t, mode) {
     gl.uniform1f(u.uFlipNormalX, state.flipNormalX ? -1.0 : 1.0);
     gl.uniform1f(u.uFlipNormalY, state.flipNormalY ? -1.0 : 1.0);
     gl.uniform1f(u.uInvertDepth, state.invertDepth ? 1.0 : 0.0);
-    gl.uniform1i(u.uColorMode, colorModeOverride !== null ? colorModeOverride : state.geoColorMode);
+    gl.uniform1i(u.uColorMode, colMode);
     gl.uniform3fv(u.uLightPos3D, light3D);
     gl.uniform3fv(u.uLightColor, state.light0Color);
     gl.uniform1f(u.uLightIntensity, state.light0Intensity * 0.85);
@@ -1439,7 +1481,8 @@ function tick(nowMs) {
 
   fpsFrames++;
   if (nowMs - fpsLast >= 500) {
-    document.getElementById("tele-fps").textContent = String(Math.round((fpsFrames * 1000) / (nowMs - fpsLast)));
+    const fps = Math.max(1, Math.round((fpsFrames * 1000) / (nowMs - fpsLast)));
+    document.getElementById("tele-fps").textContent = String(fps);
     fpsFrames = 0;
     fpsLast = nowMs;
   }

@@ -29,6 +29,10 @@ uniform sampler2D uPbrMask;      // R=emissive, G=portalMask, B=specular, A=fore
 uniform sampler2D uSemVis;       // Clean semantic visualization
 uniform sampler2D uTurboPhys;
 uniform sampler2D uTurboPortal;
+uniform sampler2D uBgPhotoPhys;
+uniform sampler2D uBgPhotoPortal;
+uniform sampler2D uBgDepthPhys;
+uniform sampler2D uBgDepthPortal;
 
 uniform vec2 uResolution;
 uniform float uAspect;           // Dynamic image width / height (supports portrait, square, ultrawide!)
@@ -79,9 +83,29 @@ float unpackDepth(sampler2D tex, vec2 uv) {
   return mix(d, 1.0 - d, uInvertDepth);
 }
 
+// Bilinear-filtered 16-bit depth unpack (eliminates NEAREST pixel staircase artifacts in POM & shadows!)
+float unpackDepthBilinear(sampler2D tex, vec2 uv) {
+  vec2 sz = vec2(textureSize(tex, 0));
+  vec2 p = clamp(uv, 0.001, 0.999) * sz - 0.5;
+  vec2 f = fract(p);
+  vec2 base = (floor(p) + 0.5) / sz;
+  vec2 stepUv = 1.0 / sz;
+  float d00 = unpackDepth(tex, base);
+  float d10 = unpackDepth(tex, base + vec2(stepUv.x, 0.0));
+  float d01 = unpackDepth(tex, base + vec2(0.0, stepUv.y));
+  float d11 = unpackDepth(tex, base + stepUv);
+  return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
+
 float getDepth(vec2 uv) {
   float dp = unpackDepth(uDepthPhys, uv);
   float dq = unpackDepth(uDepthPortal, uv);
+  return mix(dp, dq, uPortalMorph);
+}
+
+float getDepthSmooth(vec2 uv) {
+  float dp = unpackDepthBilinear(uDepthPhys, uv);
+  float dq = unpackDepthBilinear(uDepthPortal, uv);
   return mix(dp, dq, uPortalMorph);
 }
 
@@ -105,16 +129,17 @@ vec3 toWorld3D(vec2 uv, float depth) {
   return vec3(vec2(normX, normY) * dist * 1.05, depth * 1.45);
 }
 
-// 44-step Parallax Occlusion Mapping + 6 binary refinement steps
-vec2 parallaxRaymarch(vec2 baseUv, vec2 camShift) {
-  if (length(camShift) < 0.0001) return baseUv;
-  const int STEPS = 44;
-  vec2 aspectScale = uAspect >= 1.0 ? vec2(1.0 / uAspect, 1.0) * 1.35 : vec2(1.0, uAspect) * 1.35;
-  vec2 maxOffset = camShift * 0.036 * uParallaxStrength * aspectScale;
+// Clean 2-Layer LDI-Aware Parallax Occlusion Mapping (zero double-ghosting smears!)
+vec3 parallaxRaymarchLDI(vec2 baseUv, vec2 camShift) {
+  if (length(camShift) < 0.0001 || uParallaxStrength < 0.001) return vec3(baseUv, 0.0);
+  const int STEPS = 36;
+  vec2 aspectScale = uAspect >= 1.0 ? vec2(1.0 / uAspect, 1.0) * 1.25 : vec2(1.0, uAspect) * 1.25;
+  vec2 maxOffset = camShift * 0.022 * uParallaxStrength * aspectScale;
   vec2 startUv = baseUv + maxOffset * 0.46;
   vec2 deltaUv = -maxOffset / float(STEPS);
 
   float prevRayH = 1.0;
+  float prevSurfH = getDepthSmooth(startUv);
   vec2 currUv = startUv;
   float rayH = 1.0;
   float stepH = 1.0 / float(STEPS);
@@ -122,29 +147,30 @@ vec2 parallaxRaymarch(vec2 baseUv, vec2 camShift) {
   for (int i = 0; i < STEPS; i++) {
     currUv += deltaUv;
     rayH -= stepH;
-    float surfH = getDepth(currUv);
+    float surfH = getDepthSmooth(currUv);
     if (surfH >= rayH) {
       vec2 loUv = currUv - deltaUv;
       vec2 hiUv = currUv;
       float loRay = prevRayH;
       float hiRay = rayH;
-      for (int b = 0; b < 6; b++) {
+      for (int b = 0; b < 5; b++) {
         vec2 midUv = 0.5 * (loUv + hiUv);
         float midRay = 0.5 * (loRay + hiRay);
-        float midSurf = getDepth(midUv);
-        if (midSurf >= midRay) {
-          hiUv = midUv;
-          hiRay = midRay;
+        if (getDepthSmooth(midUv) >= midRay) {
+          hiUv = midUv; hiRay = midRay;
         } else {
-          loUv = midUv;
-          loRay = midRay;
+          loUv = midUv; loRay = midRay;
         }
       }
-      return clamp(0.5 * (loUv + hiUv), 0.002, 0.998);
+      vec2 hitUv = clamp(0.5 * (loUv + hiUv), 0.002, 0.998);
+      float cliffJump = abs(surfH - prevSurfH);
+      float disocc = smoothstep(0.085, 0.20, cliffJump);
+      return vec3(hitUv, disocc);
     }
     prevRayH = rayH;
+    prevSurfH = surfH;
   }
-  return clamp(baseUv - maxOffset * (getDepth(baseUv) - 0.54), 0.002, 0.998);
+  return vec3(clamp(baseUv - maxOffset * (getDepthSmooth(baseUv) - 0.54), 0.002, 0.998), 0.0);
 }
 
 // 48-Step Screen-Space Ray-Marched 3D Soft Shadows with IGN Noise Dithering
@@ -169,7 +195,7 @@ float raymarchShadow(vec2 uv, float surfDepth, vec3 lightPosUVZ, int steps) {
     if (sampleUV.x < 0.002 || sampleUV.x > 0.998 || sampleUV.y < 0.002 || sampleUV.y > 0.998) break;
 
     float rayZ = mix(surfDepth, lightZ, (maxMarch * fracDist) / max(dist2D, 0.001));
-    float occluderZ = getDepth(sampleUV);
+    float occluderZ = getDepthSmooth(sampleUV);
     float diff = occluderZ - (rayZ + startBias);
     if (diff > 0.0) {
       float penumbra = 0.024 + fracDist * 0.095;
@@ -280,10 +306,13 @@ vec3 acesToneMap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
-vec3 renderLayer(int layer, vec2 uv) {
-  if (layer == 1) return texture(uPhoto, uv).rgb;
+vec3 renderLayer(int layer, vec2 uv, float disocc) {
+  vec3 fgRgb = texture(uPhoto, uv).rgb;
+  vec3 bgRgb = mix(texture(uBgPhotoPhys, uv).rgb, texture(uBgPhotoPortal, uv).rgb, uPortalMorph);
+  vec3 albedoSRGB = mix(fgRgb, bgRgb, disocc * 0.85);
+  if (layer == 1) return albedoSRGB;
   if (layer == 2) {
-    if (uInvertDepth > 0.5) return turboColor(getDepth(uv));
+    if (uInvertDepth > 0.5) return turboColor(getDepthSmooth(uv));
     return mix(texture(uTurboPhys, uv).rgb, texture(uTurboPortal, uv).rgb, uPortalMorph);
   }
   if (layer == 3) {
@@ -292,17 +321,15 @@ vec3 renderLayer(int layer, vec2 uv) {
   }
   if (layer == 4) {
     vec3 sem = texture(uSemVis, uv).rgb;
-    vec3 pho = texture(uPhoto, uv).rgb;
-    return mix(pho * 0.35, sem, 0.82);
+    return mix(albedoSRGB * 0.35, sem, 0.82);
   }
   if (layer == 5) {
     vec4 m = texture(uPbrMask, uv);
     return vec3(m.r * 1.0 + m.g * 0.55, m.r * 0.85 + m.a * 0.5, m.b * 1.0 + m.g * 0.4);
   }
 
-  vec3 albedoSRGB = texture(uPhoto, uv).rgb;
   vec3 albedo = pow(albedoSRGB, vec3(2.2));
-  float depth = getDepth(uv);
+  float depth = getDepthSmooth(uv);
   vec3 N = getNormal(uv);
   vec4 pbr = texture(uPbrMask, uv);
   float emissive = pbr.r;
@@ -356,21 +383,23 @@ vec3 renderLayer(int layer, vec2 uv) {
 }
 
 void main() {
-  float zoom = max(uZoom, 1.0 + uParallaxStrength * 0.055);
+  float zoom = max(uZoom, 1.0 + uParallaxStrength * 0.042);
   vec2 zUv = (vUv - 0.5) / zoom + 0.5;
-  vec2 uv = parallaxRaymarch(zUv, uCamOffset);
+  vec3 pom = parallaxRaymarchLDI(zUv, uCamOffset);
+  vec2 uv = pom.xy;
+  float disocc = pom.z;
 
-  vec3 col = renderLayer(uViewMode, uv);
+  vec3 col = renderLayer(uViewMode, uv, disocc);
 
   if (uCompareMode == 1) {
-    if (vUv.x > uSplitX) col = renderLayer(uCompareLayer, uv);
+    if (vUv.x > uSplitX) col = renderLayer(uCompareLayer, uv, disocc);
     float line = smoothstep(0.0022, 0.0005, abs(vUv.x - uSplitX));
     col = mix(col, vec3(1.0), line * 0.9);
   } else if (uCompareMode == 2) {
     vec2 d = (vUv - uMouseUv) * vec2(uAspect >= 1.0 ? uAspect : 1.0, uAspect >= 1.0 ? 1.0 : 1.0 / max(uAspect, 0.2));
     float r = length(d);
     float radius = 0.21;
-    if (r < radius) col = renderLayer(uCompareLayer, uv);
+    if (r < radius) col = renderLayer(uCompareLayer, uv, disocc);
     float ring = smoothstep(0.0045, 0.001, abs(r - radius));
     col = mix(col, vec3(0.45, 0.92, 1.0), ring * 0.95);
   }
@@ -389,11 +418,14 @@ in vec2 aUv;
 
 uniform sampler2D uDepthPhys;
 uniform sampler2D uDepthPortal;
+uniform sampler2D uBgDepthPhys;
+uniform sampler2D uBgDepthPortal;
 uniform mat4 uMvp;
 uniform float uAspect;
 uniform float uPortalMorph;
 uniform float uDepthScale;
 uniform float uInvertDepth;
+uniform float uIsBackplate;
 
 out vec2 vUv;
 out float vDepth;
@@ -401,8 +433,9 @@ out float vGradJump;
 out vec3 vWorldPos;
 
 float getD(vec2 uv) {
-  vec3 p = texture(uDepthPhys, clamp(uv, 0.001, 0.999)).rgb;
-  vec3 q = texture(uDepthPortal, clamp(uv, 0.001, 0.999)).rgb;
+  vec2 cUv = clamp(uv, 0.001, 0.999);
+  vec3 p = uIsBackplate > 0.5 ? texture(uBgDepthPhys, cUv).rgb : texture(uDepthPhys, cUv).rgb;
+  vec3 q = uIsBackplate > 0.5 ? texture(uBgDepthPortal, cUv).rgb : texture(uDepthPortal, cUv).rgb;
   float dp = (p.r * 255.0 * 256.0 + p.g * 255.0) / 65535.0;
   float dq = (q.r * 255.0 * 256.0 + q.g * 255.0) / 65535.0;
   float d = mix(dp, dq, uPortalMorph);
@@ -423,9 +456,9 @@ void main() {
 
   float halfW = uAspect >= 1.0 ? min(uAspect, 2.2) : 1.0;
   float halfH = uAspect >= 1.0 ? 1.0 : min(1.0 / max(uAspect, 0.45), 1.65);
-  float zDist = mix(3.2, 0.95, d);
-  float zPos = (d - 0.5) * 1.45 * uDepthScale;
-  float spread = mix(1.0, zDist * 0.54, 0.42 * uDepthScale);
+  float zDist = mix(3.1, 1.0, d);
+  float zPos = (d - 0.5) * 1.25 * uDepthScale - (uIsBackplate > 0.5 ? 0.016 : 0.0);
+  float spread = mix(1.0, zDist * 0.54, 0.38 * uDepthScale);
   vec3 pos = vec3(
     (aUv.x - 0.5) * 2.0 * halfW * spread,
     (0.5 - aUv.y) * 2.0 * halfH * spread,
@@ -446,6 +479,8 @@ in vec3 vWorldPos;
 out vec4 outColor;
 
 uniform sampler2D uPhoto;
+uniform sampler2D uBgPhotoPhys;
+uniform sampler2D uBgPhotoPortal;
 uniform sampler2D uNormPhys;
 uniform sampler2D uNormPortal;
 uniform sampler2D uPbrMask;
@@ -458,6 +493,7 @@ uniform float uEdgeCut;
 uniform float uFlipNormalX;
 uniform float uFlipNormalY;
 uniform float uInvertDepth;
+uniform float uIsBackplate;
 uniform int uColorMode;
 uniform vec3 uLightPos3D;
 uniform vec3 uLightColor;
@@ -481,14 +517,20 @@ vec3 turboColor(float x) {
 }
 
 void main() {
-  float fragCliff = max(abs(dFdx(vDepth)), abs(dFdy(vDepth))) * 2.6;
-  float cliffMetric = max(vGradJump, fragCliff);
-  float threshold = mix(0.26, 0.018, uEdgeCut);
-  if (uEdgeCut > 0.01 && cliffMetric > threshold) discard;
+  if (uIsBackplate < 0.5) {
+    float fragCliff = max(abs(dFdx(vDepth)), abs(dFdy(vDepth))) * 2.4;
+    float cliffMetric = max(vGradJump, fragCliff);
+    float threshold = mix(0.24, 0.022, uEdgeCut);
+    if (uEdgeCut > 0.01 && cliffMetric > threshold) discard;
+  }
+
+  vec3 baseTex = uIsBackplate > 0.5
+    ? mix(texture(uBgPhotoPhys, vUv).rgb, texture(uBgPhotoPortal, vUv).rgb, uPortalMorph)
+    : texture(uPhoto, vUv).rgb;
 
   vec3 col;
   if (uColorMode == 1) {
-    col = texture(uPhoto, vUv).rgb;
+    col = baseTex;
   } else if (uColorMode == 2) {
     col = uInvertDepth > 0.5 ? turboColor(vDepth) : mix(texture(uTurboPhys, vUv).rgb, texture(uTurboPortal, vUv).rgb, uPortalMorph);
   } else if (uColorMode == 3) {
@@ -497,7 +539,7 @@ void main() {
   } else if (uColorMode == 4) {
     col = texture(uSemVis, vUv).rgb;
   } else {
-    vec3 albedo = pow(texture(uPhoto, vUv).rgb, vec3(2.2));
+    vec3 albedo = pow(baseTex, vec3(2.2));
     vec3 N = normalize(mix(decodeN(texture(uNormPhys, vUv).rgb), decodeN(texture(uNormPortal, vUv).rgb), uPortalMorph));
     vec4 pbr = texture(uPbrMask, vUv);
     vec3 toL = uLightPos3D - vWorldPos;
@@ -601,9 +643,9 @@ void main() {
 
   float halfW = uAspect >= 1.0 ? min(uAspect, 2.2) : 1.0;
   float halfH = uAspect >= 1.0 ? 1.0 : min(1.0 / max(uAspect, 0.45), 1.65);
-  float zDist = mix(3.2, 0.92, d);
-  float zPos = (d - 0.5) * 1.55 * uDepthScale;
-  float spread = mix(1.0, zDist * 0.54, 0.42 * uDepthScale);
+  float zDist = mix(3.1, 1.0, d);
+  float zPos = (d - 0.5) * 1.25 * uDepthScale;
+  float spread = mix(1.0, zDist * 0.54, 0.38 * uDepthScale);
   vec3 pos = vec3(
     (aUv.x - 0.5) * 2.0 * halfW * spread,
     (0.5 - aUv.y) * 2.0 * halfH * spread,
@@ -613,7 +655,7 @@ void main() {
   vec4 clip = uMvp * vec4(pos, 1.0);
   gl_Position = clip;
   float distCam = max(clip.w, 0.45);
-  gl_PointSize = clamp((uPointSize * 4.4) / distCam, 1.8, 18.0);
+  gl_PointSize = clamp((uPointSize * 4.5) / distCam, 2.0, 18.0);
   vAlpha = 1.0;
 
   if (uColorMode == 1) {
@@ -651,10 +693,8 @@ out vec4 outColor;
 void main() {
   if (vAlpha < 0.01) discard;
   vec2 c = gl_PointCoord * 2.0 - 1.0;
-  float r2 = dot(c, c);
-  if (r2 > 1.0) discard;
-  float soft = smoothstep(1.0, 0.65, r2);
-  outColor = vec4(vColor, soft);
+  if (dot(c, c) > 1.0) discard;
+  outColor = vec4(vColor, 1.0);
 }
 `;
 
